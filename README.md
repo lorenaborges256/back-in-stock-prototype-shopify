@@ -1,420 +1,132 @@
-# Shopify Back-in-Stock Notification Prototype - Usage & Installation Guide
+# Back-in-Stock Prototype — CI/CD Pipeline Documentation
 
-## Table of Contents
-1. [Project Overview](#1-project-overview)
-2. [Project Structure](#2-project-structure)
-3. [Prerequisites](#3-prerequisites)
-4. [Installation & Setup](#4-installation--setup)
-5. [API Endpoints](#5-api-endpoints)
-6. [Testing with Bruno](#6-testing-with-bruno)
-7. [Docker Development Environment](#7-docker-development-environment)
-8. [Code Documentation](#8-code-documentation)
-9. [Future Enhancements](#9-future-enhancements)
+[![CI/CD Pipeline](https://github.com/lorenaborges256/back-in-stock-prototype-shopify/actions/workflows/ci.yml/badge.svg)](https://github.com/lorenaborges256/back-in-stock-prototype-shopify/actions/workflows/ci.yml)
+[![Node](https://img.shields.io/badge/Node.js-22.x-339933?logo=nodedotjs)](https://nodejs.org/)
+[![Cloud Run](https://img.shields.io/badge/Cloud%20Run-Deployed-4285F4?logo=googlecloud)](https://console.cloud.google.com/run)
+[![MongoDB Atlas](https://img.shields.io/badge/MongoDB-Atlas-47A248?logo=mongodb)](https://cloud.mongodb.com/)
+
+> **Note:** For the original prototype documentation (ERD, data model, API endpoints and local Docker Compose setup), see **[README_V1.md](Documentation/README_V1.md)**.
+
+**Course:** DEV1004 — DevOps Principles and Practices — Assessment 3  
+**Student:** Lorena Borges Amaral (ID: 16097) — Coder Academy / AIT  
+**Repository:** https://github.com/lorenaborges256/back-in-stock-prototype-shopify  
+**Cloud:** Google Cloud Platform (Cloud Run, `australia-southeast1`) | **Database:** MongoDB Atlas  
 
 ---
 
 ## 1. Project Overview
 
-This repository contains an **API-focused prototype** for a Shopify-style back-in-stock notification workflow. The application is built with Node.js, Express, MongoDB, and Mongoose. It exposes HTTP endpoints for receiving notification requests, processing development inventory events, and checking service health. Security and request-handling middleware are provided by Helmet, CORS, and Express JSON parsing.
+The **Back-in-Stock Prototype** is a backend API for an e-commerce platform. The original idea was for customers to register their interest in out-of-stock products and automatically receive an email notification when the item is back in stock. Because of limited development time, the email sending part was deferred to future work — this prototype instead delivers the core backend logic (request registration, validation, inventory-event matching and MongoDB persistence) and serves as the real application used to build this CI/CD pipeline.
 
-The implemented workflow allows a customer to register interest in an unavailable product variant. During development, an inventory-event endpoint can simulate a stock update. When an event reports positive availability for the same shop domain and inventory item, the application finds matching pending notification requests and changes their status to `matched`. MongoDB persists both notification requests and processed inventory events, including duplicate-event protection. 
-
-The project can run directly with Node.js and MongoDB or in a containerised local environment. The Docker configuration builds a versioned API image and uses Docker Compose to run two services: the Express API and MongoDB. Compose publishes only the API on port `3001`, places both services on a private bridge network, waits for a healthy MongoDB service before starting the API, and stores database data in the named `mongodb_data` volume.
-
-### Current Scope
-
-| Implemented in this prototype | Intentionally not implemented |
-| --- | --- |
-| Notification-request registration and validation | Live Shopify API integration |
-| Development-only inventory-event simulation | Shopify webhook reception |
-| Matching pending requests to positive inventory updates | Email or other customer-notification delivery |
-| Duplicate request and duplicate event prevention | Production queueing, retries, and notification delivery tracking |
-| MongoDB persistence, API health check, and error handling | A storefront user interface or production deployment |
-| Dockerfile, Docker Compose environment, private service network, and persistent MongoDB volume |  |
-
-The repository uses invented test data and is intended for educational and prototype purposes. It must not be used with real customer information or production credentials.
+| What was built | Technology | Evidence |
+| --- | --- | --- |
+| 10 automated tests | Vitest + Supertest | `tests/` folder + test artifact |
+| Containerised app | Docker (Node 22 Alpine) | `Dockerfile`, non-root user |
+| CI/CD pipeline | GitHub Actions | 2 jobs: test → deploy |
+| Image registry | Google Artifact Registry | Versioned images tagged with git SHA |
+| Cloud hosting | Google Cloud Run (serverless) | Live HTTPS service |
+| Database | MongoDB Atlas | `back_in_stock_prototype` DB |
+| Secure auth | Workload Identity Federation | Keyless OIDC (no JSON keys) |
+| Secrets | GitHub Actions Secrets | `MONGODB_URI` stored encrypted |
 
 ---
 
-## 2. Project Structure
+## 2. What is CI/CD and Why I Used It
 
-### ERD
+**Continuous Integration (CI)** is the practice of automatically testing code every time it changes. In my pipeline, every pull request and every push to `main` runs 10 automated tests in under 15 seconds. If a test fails, the build goes red and the problem is found immediately — before the code is merged. This avoids the classic "it works on my machine" problem, because tests always run in a clean, reproducible Ubuntu environment using `npm ci` with the exact dependencies locked in `package-lock.json`.
 
-![ERD Back to Stock Prototype](./_img/backinstockdatamodel.drawio.png)
+**Continuous Deployment (CD)** takes it one step further: once all tests pass on the `main` branch, the pipeline automatically builds a Docker image and deploys the new version straight to Google Cloud Run, with no manual steps. This eliminates human errors during deployment (like forgetting an environment variable or using the wrong port), and every release is traceable back to an exact git commit.
 
-BACK-TO-STOCK-PROTOTYPE-SHOPIFY
+My two stages are connected so that **deployment only happens if the test job passes first** (`needs: test` in the workflow):
 
-The repository separates application code, Docker configuration, documentation, and supporting visual assets. The `src/` directory contains the runtime API; the Docker files at the repository root define the containerised environment; and the documentation and image folders provide supporting material rather than application runtime dependencies.
+![CI/CD Pipeline simple high-level flow Diagram](_img/cicd/auto_pipeline.drawio.png)
 
-```text
-back-in-stock-prototype-shopify/
-├── src/                                      # Express API source code
-│   ├── app.js                                # Express setup, middleware, health route, and route mounting
-│   ├── server.js                             # MongoDB connection and HTTP server startup
-│   ├── config/
-│   │   ├── database.js                       # Database connection configuration
-│   │   └── env.js                            # Environment-variable loading and validation
-│   ├── controllers/
-│   │   ├── inventoryFixtureController.js     # Development inventory-event endpoint controller
-│   │   └── notificationRequestController.js  # Notification-request controller
-│   ├── middleware/
-│   │   ├── errorHandler.js                   # Not-found and application error handling
-│   │   ├── validateInventoryFixtureEvent.js  # Inventory-event request validation
-│   │   └── validateNotificationRequest.js    # Notification-request validation
-│   ├── models/
-│   │   ├── NotificationRequest.js            # Mongoose model for customer requests
-│   │   └── ProcessedInventoryEvent.js        # Mongoose model for idempotent event processing
-│   ├── routes/
-│   │   ├── inventoryFixtureRoutes.js         # Development inventory-event routes
-│   │   └── notificationRoutes.js             # Notification-request routes
-│   └── services/
-│       └── inventoryEventService.js           # Inventory-event matching logic
-│
-├── Dockerfile                                # Builds the Node.js API image and defines its health check
-├── compose.yaml                              # Runs the `api` and `mongo` services, network, and data volume
-├── .dockerignore                             # Removes non-runtime files from the Docker build context
-├── .env.example                              # Example local environment-variable configuration
-├── package.json                              # Project metadata, scripts, and dependencies
-├── package-lock.json                         # Locked dependency versions for repeatable npm installs
-├── Documentation/                            # Supporting report and editable architecture source diagram
-│   ├── 16097_BorgesAmaral_Lorena_ISK1002_A2.md
-│   └── DEV1004_AAD.drawio
-├── _img/                                     # Rendered diagrams and prototype screenshots used by the README/docs
-│   ├── DEV1004_AAD.drawio.png
-│   ├── InventoryEventDataflow.drawio.png
-│   ├── NotificationRequestDataflow.drawio.png
-│   └── ...
-├── README.md                                 # Installation, API, Docker, and project documentation
-└── .gitignore                                # Git exclusions, including the local `.env` file
-```
+---
 
-## 3. Prerequisites
+## 3. How the Pipeline Works
 
-### Software
-The project can be run either in the recommended Docker Compose environment or directly with Node.js. Choose one of the two options below.
+The workflow is defined in `.github/workflows/ci.yml` and has two jobs:
 
-| Requirement| Required for Docker Compose | Required for direct Node.js run | Purpose |
-|---|---|---|---|
-| Git| Yes| Yes| Clone the repository.|
-| Docker Desktop, or Docker Engine with the Docker Compose plugin | Yes| No | Build and run the API and MongoDB containers.|
-| Node.js 22.x and npm| No| Yes| Install dependencies and run the Express API directly.|
-| MongoDB Atlas account or local MongoDB instance| No| Yes| Provide database persistence when not using Docker Compose. |
-| Bruno, Postman, curl, or another HTTP client| Optional| Optional| Test the health and API endpoints.|
+1. **`test` job (CI):** runs on every pull request and push. It checks out the code, installs dependencies with `npm ci`, runs all 10 tests, and uploads the test log as a downloadable artifact kept for 30 days.
+2. **`deploy` job (CD):** runs only on `main` after the tests pass. It authenticates to Google Cloud using Workload Identity Federation (keyless OIDC), builds and pushes a Docker image tagged with the git commit SHA, deploys it to Cloud Run on port 3001, waits until the `/health` endpoint answers with HTTP 200, and uploads a deployment summary artifact.
 
-Verify installation:
+![Detailed stage-by-stage CI/CD Pipeline Diagram](_img/cicd/pipeline_diagram.drawio.png)
+
+The pipeline also has a **manual trigger** (`workflow_dispatch`) so it can be re-run on demand, and a **weekly schedule** (Mondays at 03:00 UTC) that runs the tests to catch any dependency issues over time.
+
+
+---
+
+## 4. Cloud Architecture
+
+The cloud architecture connects five main environments: the developer workstation, GitHub, Google Cloud Platform, MongoDB Atlas, and the end users. The GitHub repository triggers a GitHub Actions runner that authenticates to Google Cloud via keyless Workload Identity Federation, pushes versioned container images to Google Artifact Registry, and deploys new revisions to Google Cloud Run in the Sydney region (australia-southeast1). Cloud Run executes the containerised API and securely connects over TLS to a managed MongoDB Atlas database using credentials scoped strictly to the back_in_stock_prototype database. All services emit logs into Google Cloud Logging for observability, and end users interact with the application over HTTPS.
+
+![Cloud Architecture Diagram](_img/cicd/cloud_architecture_diagram.drawio.png)
+
+![Google Cloud Run — Versioned Revision History](_img/cicd/cloud_run_revisions.png)
+
+## 5. Tools and Services Used (and Why)
+
+| Tool | What it does in this project | Why I chose it over alternatives |
+| --- | --- | --- |
+| **GitHub Actions** | Runs the test and deploy workflow | Free (2,000 min/month), built directly into GitHub where my code already lives, no server to maintain — better for a student project than Jenkins (self-hosted) or GitLab CI (would need moving the repo). |
+| **Docker** | Packages the app into a reproducible container image | Guarantees the same behaviour locally, in CI, and in the cloud. Better than deploying raw code to a VM because the entire environment is version-controlled. |
+| **Google Artifact Registry** | Stores and versions Docker images | Native to GCP, lets me keep an immutable image per commit for revision history and easy rollbacks. |
+| **Google Cloud Run** | Hosts the containerised API | Serverless, scales to zero so cost is $0 when idle, keeps a versioned revision of every deployment with one-click rollbacks. I chose it over AWS EC2 because EC2 is always-on (paid) and requires server maintenance, and over Heroku which no longer has a free tier. |
+| **MongoDB Atlas** | Hosted database | Managed backups, free shared cluster, already in use for class. I created a separate `back_in_stock_prototype` database and a dedicated user (`backinstock_user`) with permissions limited to this database only. |
+| **Vitest + Supertest** | Runs the 10 automated tests | My app uses ES modules (`import/export`, `"type": "module"`). Jest has known issues with ESM, while Vitest supports it natively out of the box and runs tests in under a second. |
+| **Workload Identity Federation** | Authenticates GitHub Actions to GCP | Keyless OIDC — short-lived tokens instead of permanent JSON keys. Google actually blocks key creation by default for security, so this was both the recommended and more secure choice. |
+
+---
+
+## 6. Security
+
+- **No secrets in git:** `MONGODB_URI` is stored as an encrypted GitHub repository secret and injected at deploy time.
+
+![GitHub Actions Secrets and Variables](_img/cicd/GitHubActions_Secrets.png)
+
+- **Least privilege:** the deploy service account only has the three roles it needs (`run.admin`, `artifactregistry.writer`, `serviceAccountUser`).
+- **Database isolation:** the database user can only read/write to `back_in_stock_prototype`, not the other databases on the same cluster.
+
+![GMongoDB Atlas Database User](_img/cicd/db_backinstock_user.png)
+
+- **Non-root container:** the Docker image runs as the unprivileged `node` user.
+- **Minimal workflow permissions:** the workflow only requests `contents: read` and `id-token: write`.
+---
+
+## 7. How to Run and Verify
 
 ```bash
-# Docker Compose route
-docker --version
-docker compose version
-
-# Direct Node.js route
-node -v
-npm -v
-```
-
-### Hardware and network
-A standard desktop or laptop capable of running Node.js and accessing a MongoDB development database is sufficient. No performance benchmark or minimum hardware specification has been completed for this MVP.
-
-### Required knowledge
-You should be comfortable with basic command-line use, Node.js package installation, HTTP requests, and MongoDB connection strings. The project uses only invented test data. Do not use a real customer email address, real Shopify customer data, or production credentials.
-
-## 4. Installation & Setup
-
-### Step 1: Clone the Repositories
-
-```bash
-
+# Clone and run tests locally
 git clone https://github.com/lorenaborges256/back-in-stock-prototype-shopify.git
-
 cd back-in-stock-prototype-shopify
+npm install
+npm test
+
+# Check the live deployment
+curl https://back-in-stock-api-571099921877.australia-southeast1.run.app/health
 ```
+![Evidence /health endpoint with HTTP 200](_img/cicd/health_http200.png)
 
-### Step 2: install packages
+To see the pipeline evidence: go to **Actions** in this repo → open the latest run on `main` → both jobs are green → under **Artifacts** you can download `test-results` and `deployment-summary`.
 
-```bash
-npm ci
-```
-### Step 3: Create the local environment file .env
+![CI/CD Pipeline Success evidence - GitHub Actions run page with both jobs green + 2 artifacts](_img/cicd/pipeline_success_artifacts.png)
 
-```bash
-NODE_ENV=development
-PORT=3001
-MONGODB_URI=mongodb://127.0.0.1:27017/back_in_stock_prototype
-```
+---
 
-### Step 4: Start application
+## 8. Problems I Solved During Implementation
 
-```bash
-npm run dev
-```
-You should see:
+1. **Service account keys blocked:** Google's security policy (`iam.disableServiceAccountKeyCreation`) blocks creating JSON keys. Instead of disabling the policy, I switched to Workload Identity Federation (keyless OIDC), which is Google's recommended approach.
+2. **Cloud Run reserved PORT variable:** Passing `PORT=3001` inside `--set-env-vars` failed because Cloud Run reserves `PORT` as a system variable. I removed it from `--set-env-vars` and used the `--port 3001` flag instead.
+3. **MongoDB permission denied:** The first deployment succeeded but the container crashed at startup because the Atlas user only had permissions for a different database name. I updated the user privileges in Atlas to `readWrite` on `back_in_stock_prototype` and re-ran the job — it passed immediately.
+4. **Action deprecation warnings:** `google-github-actions/auth` and `setup-gcloud` showed Node 20 deprecation warnings on the GitHub runner. I upgraded both from `@v2` to `@v3`, leaving the pipeline 100% green with zero warnings.
 
-```
-MongoDB connection established.
-Back-in-stock API listening on port 3001.
-```
+---
 
-## 5. API Endpoints
+## 9. References
 
-### A. Health Check
-
-Use Bruno or another HTTP client to send a request to the health endpoint:
-```
-GET http://localhost:3001/health
-```
-
-Response:
-
-```json
-{
-  "status": "ok"
-}
-```
-
-### B. Create Notification Request
-
-Request
-```
-POST http://localhost:3001/api/notifications
-``` 
-Body `<JSON>`
-```json
-{
-  "firstName": "John",
-  "email": "john@example.com",
-  "notificationConsent": true,
-  "shopDomain": "sports-shop.local",
-  "productId": "P100",
-  "variantId": "V100",
-  "inventoryItemId": "INV100",
-  "productTitle": "Nike Air Runner",
-  "variantTitle": "Size 10",
-  "productUrl": "https://sports-shop.local/products/nike-air-runner"
-}
-```
-Response:
-```json
-{
-  "message": "Your notification request has been received. If an active request already exists, another request will not be created."
-}
-```
-
-### C. Create Inventory Event
-
-Development-only endpoint.
-
-```
-POST http://localhost:3001/api/inventory-events
-```
-Example body:
-```json
-{
-  "deliveryId": "EVT-001",
-  "shopDomain": "sports-shop.local",
-  "inventoryItemId": "INV100",
-  "locationId": "LOC001",
-  "available": 5
-}
-```
-Example response:
-
-```json
-{
-  "message": "The inventory event was processed successfully.",
-  "outcome": "processed",
-  "matchedRequestCount": 1,
-  "transitionedRequestCount": 1
-}
-```
-## 6. Testing with Bruno
-
-- Step 1 - Create a notification request:
-Request
-```
-POST http://localhost:3001/api/notifications
-``` 
-Body `<JSON>`
-```json
-{
-  "firstName": "John",
-  "email": "john@example.com",
-  "notificationConsent": true,
-  "shopDomain": "sports-shop.local",
-  "productId": "P100",
-  "variantId": "V100",
-  "inventoryItemId": "INV100",
-  "productTitle": "Nike Air Runner",
-  "variantTitle": "Size 10",
-  "productUrl": "https://sports-shop.local/products/nike-air-runner"
-}
-```
-Response:
-```json
-{
-  "message": "Your notification request has been received. If an active request already exists, another request will not be created."
-}
-```
-
-- Step 2 - Create an inventory event with the same `inventoryItemId`:
-```
-POST http://localhost:3001/api/inventory-events
-
-```
-Body `<JSON>`
-```json
-{
-  "deliveryId": "EVT-001",
-  "shopDomain": "sports-shop.local",
-  "inventoryItemId": "INV100",
-  "locationId": "LOC001",
-  "available": 5
-}
-```
-
-- Step 3 - Observe the response on :
-
-```json
-{
-  "outcome": "processed",
-  "matchedRequestCount": 1,
-  "transitionedRequestCount": 1
-}
-```
-In MongoDB Compass, connect to the `back_in_stock_prototype` database and open the `notificationrequests` collection. Locate the notification request created with the test email address, such as `john@example.com`. Confirm that the document contains `inventoryItemId: "INV100"` and that its `status` has changed from `"pending"` to `"matched"` after the inventory event is processed. Then open the `processedinventoryevents` collection and confirm that an event with `deliveryId: "EVT-001"` has been recorded with `processingStatus: "processed"`. This verifies that the application saved the notification request, received the inventory update, and successfully matched the two records.
-
-## 7. Docker Development Environment
-
-The application can be run in a repeatable Docker development environment. The `api` service runs the Node.js and Express application, while the `mongo` service provides MongoDB persistence. Docker Compose creates a private bridge network so the API can connect to MongoDB using the service hostname `mongo`. Only the API is exposed to the host machine on port `3001`; MongoDB remains private to the Docker network.
-
-### 7.1 Container Files
-
-| File | Purpose |
-| --- | --- |
-| `Dockerfile` | Builds a versioned Node.js API image and starts the application with `npm start`. |
-| `compose.yaml` | Defines the API and MongoDB services, environment variables, port mapping, health checks, private network, and persistent volume. |
-| `.dockerignore` | Excludes local dependencies, environment files, Git metadata, logs, documentation, and other unnecessary files from the Docker build context. |
-| `.env` | Local-only runtime configuration for non-container execution. This file is ignored by Git and must not contain committed secrets. |
-
-### 7.2 Image Naming and Tags
-
-The API image uses the consistent local image name and semantic version tag shown below:
-
-```bash
-docker build --tag back-in-stock-api:1.0.0 .
-```
-
-The repository name, `back-in-stock-api`, identifies the application component. The version tag, `1.0.0`, identifies the build version. The Dockerfile also uses deliberate base-image versioning with `node:22.13.0-alpine`, rather than an unversioned `latest` tag. The Compose database service uses the versioned `mongo:8.0` image.
-
-### 7.3 Environment Variables and Security
-
-| Variable | API-only local value | Docker Compose value | Purpose |
-| --- | --- | --- | --- |
-| `NODE_ENV` | `development` | `development` | Enables the development-only inventory-event simulation route for testing. |
-| `PORT` | `3001` | `3001` | Sets the Express API listening port. |
-| `MONGODB_URI` | `mongodb://127.0.0.1:27017/back_in_stock_prototype` | `mongodb://mongo:27017/back_in_stock_prototype` | Sets the database connection address. Docker Compose uses the internal service hostname `mongo`. |
-
-The local `.env` file is excluded from Git and Docker build context. No production credentials are stored in this repository. The container runs as the non-root `node` user, Docker exposes only the API port, and the MongoDB port is not published to the host machine.
-
-### 7.4 Build and Run Commands
-
-Start the complete Docker Compose development environment:
-
-```bash
-docker compose up --build --detach --wait
-```
-
-Check service status:
-
-```bash
-docker compose ps
-```
-
-View API logs:
-
-```bash
-docker compose logs --tail=50 api
-```
-
-Test the containerised API health endpoint:
-
-```text
-GET http://localhost:3001/health
-```
-
-Stop the services while preserving the MongoDB named volume:
-
-```bash
-docker compose down
-```
-
-Remove the services and the named volume when a complete database reset is required:
-
-```bash
-docker compose down --volumes
-```
-
-### 7.5 Docker Architecture and Verification
-
-![Docker Compose Application Architecture Diagram](./_img/DEV1004_AAD.drawio.png)
-
-The application architecture diagram in `Documentation/DEV1004_AAD.drawio` represents the Docker Compose environment. A Bruno client or browser sends HTTP requests to host port `3001`, which Docker forwards to the Node.js and Express API container. The API receives `NODE_ENV`, `PORT`, and `MONGODB_URI` at runtime. It connects to the MongoDB container through the private Docker network using `mongo:27017`. The MongoDB container stores persistent data in the named `mongodb_data` volume.
-
-The solution was verified by building the `back-in-stock-api:1.0.0` image, running it as an individual container, and receiving `200 OK` from `/health`. 
-
-![Docker Compose Application GET /health](./_img/statusOK_GET_health_Compose_test.png)
-
-The Compose environment was then started successfully with healthy API and MongoDB services. A notification request was accepted with `202 Accepted`, a matching inventory event returned `200 OK` with one matched and transitioned request, and the private MongoDB container confirmed the final `matched` notification status and `processed` inventory-event status.
-
-Bruno Evidence:
-![Docker Compose Application Notification Request 202 Accepted](./_img/NotificationRequest_Compose_test_202Accepted.png)
-
-![Docker Compose Application Inventory Event 200 OK](./_img/InventoryEvent_Compose_Test_200OK.png)
-
-MongoDB Compass Notification Request Matched Status, after Notification Request and Inventory Event been registred.
-![Docker Compose Application Notification Request Matched Status](./_img/NotificationRequest_Status_matched.png)
-
-
-## 8. Code Documentation
-
-The project includes comments throughout the codebase to explain:
-
-- Route responsibilities
-- Validation logic
-- Inventory event processing
-- Error handling
-- Database initialization
-
-Examples include:
-
-```js
-/**
-* Creates a back-in-stock notification request.
-*/
-```
-and
-
-```js
-/**
-* Development-only endpoint used to simulate
-* inventory updates.
-*/
-```
-
-These comments assist future developers in understanding the purpose and behaviour of each component.
-
-## 9. Future Enhancements
-Potential future improvements include:
-
-- Shopify webhook integration
-- Email notification delivery
-- Retry mechanisms for failed notifications
-- Queue-based event processing
-
-![Draft Future implementation on Shopify Store ](./_img/backInStock_ProductAvailable.png) Product Variant - ICE - Available
-
-![Draft Future implementation on Shopify Store ](./_img/backInStock_ProductSoldOut_button.png) Product Variant - ICE - Unavailable, Sold Out Button
-
-![Draft Future implementation on Shopify Store ](./_img/backInStock_ProductSoldOut_NotifymeButton.png) Product Variant - ICE - Unavailable Notify-me Button
-
-![Draft Future implementation on Shopify Store ](./_img/backInStock_NotifymeForm.png) Product Variant - ICE - Notify-me Form
+- GitHub Actions documentation: https://docs.github.com/actions
+- Google Cloud Run documentation: https://cloud.google.com/run/docs
+- Workload Identity Federation: https://cloud.google.com/iam/docs/workload-identity-federation
+- MongoDB Atlas documentation: https://www.mongodb.com/docs/atlas/
+- Vitest documentation: https://vitest.dev/
