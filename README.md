@@ -5,7 +5,7 @@
 [![Cloud Run](https://img.shields.io/badge/Cloud%20Run-Deployed-4285F4?logo=googlecloud)](https://console.cloud.google.com/run)
 [![MongoDB Atlas](https://img.shields.io/badge/MongoDB-Atlas-47A248?logo=mongodb)](https://cloud.mongodb.com/)
 
-> **Note:** For the original prototype documentation (ERD, data model, API endpoints and local Docker Compose setup), see **[README_V1.md](Documentation/README_V1.md)**.
+> **Note:** For the original prototype documentation (ERD, data model, API endpoints and local Docker Compose setup), see **[README_V1.md](/README_V1.md)**.
 
 **Course:** DEV1004 — DevOps Principles and Practices — Assessment 3  
 **Student:** Lorena Borges Amaral (ID: 16097) — Coder Academy / AIT  
@@ -47,13 +47,31 @@ My two stages are connected so that **deployment only happens if the test job pa
 
 The workflow is defined in `.github/workflows/ci.yml` and has two jobs:
 
-1. **`test` job (CI):** runs on every pull request and push. It checks out the code, installs dependencies with `npm ci`, runs all 10 tests, and uploads the test log as a downloadable artifact kept for 30 days.
-2. **`deploy` job (CD):** runs only on `main` after the tests pass. It authenticates to Google Cloud using Workload Identity Federation (keyless OIDC), builds and pushes a Docker image tagged with the git commit SHA, deploys it to Cloud Run on port 3001, waits until the `/health` endpoint answers with HTTP 200, and uploads a deployment summary artifact.
+1. **`test` job (CI):** checks out the repository, sets up Node.js, installs
+   dependencies with `npm ci`, and runs the automated test suite. Test output
+   is uploaded as a downloadable artifact with 30-day retention.
+
+2. **`deploy` job (CD):** authenticates to Google Cloud using Workload
+   Identity Federation, builds and pushes a Docker image tagged with the
+   commit SHA, and deploys it to Google Cloud Run. It then checks the
+   `/health` endpoint and uploads a deployment summary.
 
 ![Detailed stage-by-stage CI/CD Pipeline Diagram](_img/cicd/pipeline_diagram.drawio.png)
 
-The pipeline also has a **manual trigger** (`workflow_dispatch`) so it can be re-run on demand, and a **weekly schedule** (Mondays at 03:00 UTC) that runs the tests to catch any dependency issues over time.
+The test job runs for pull requests targeting `main`, pushes to `main`,
+manual runs, and the weekly schedule.
 
+Deployment occurs only when the tests pass, the workflow is running on
+`main`, and the triggering event is either a push or a manual run.
+Pull-request runs and scheduled runs do not deploy.
+
+The manual trigger (`workflow_dispatch`) allows the workflow to be run on
+demand. A manual run on `main` tests and deploys; a manual run on another
+branch tests only.
+
+The weekly schedule runs on Mondays at 03:00 UTC. It runs the test job
+against the default branch and skips deployment. This provides a recurring
+check that the existing test suite still passes in the CI environment.
 
 ---
 
@@ -64,6 +82,25 @@ The cloud architecture connects five main environments: the developer workstatio
 ![Cloud Architecture Diagram](_img/cicd/cloud_architecture_diagram.drawio.png)
 
 ![Google Cloud Run — Versioned Revision History](_img/cicd/cloud_run_revisions.png)
+
+### Development and Deployed Application Scope
+
+The inventory-event endpoint (`POST /api/inventory-events`) is a
+development-only fixture used to simulate inventory updates. The
+application mounts this route only when `NODE_ENV=development`.
+
+The CI/CD pipeline deploys Cloud Run with `NODE_ENV=production`, so the
+inventory-event fixture is not available in the deployed service.
+Requests to that route in production return the application's not-found
+response.
+
+The deployed prototype exposes the health endpoint and the
+notification-request endpoint. It does not receive live Shopify webhooks
+or provide a production inventory-event ingestion endpoint.
+
+Inventory matching can be demonstrated in the local development
+environment using simulated events. Live Shopify integration and email
+delivery remain future work.
 
 ## 5. Tools and Services Used (and Why)
 
@@ -106,11 +143,44 @@ npm test
 # Check the live deployment
 curl https://back-in-stock-api-571099921877.australia-southeast1.run.app/health
 ```
+### Automated Test Coverage and Limitations
+
+The automated suite contains 10 tests across three files:
+
+- `health.test.js` checks the health response and handling of unknown routes.
+- `notifications.test.js` checks valid notification requests, duplicate
+  request handling, and validation of email and consent.
+- `inventoryEvents.test.js` checks inventory-event service behaviour for
+  positive stock, duplicate events, and zero stock.
+
+The health and notification tests exercise the Express application using
+Supertest. The inventory-event tests call the service directly; they do
+not exercise the development-only inventory HTTP endpoint.
+
+Database-related tests mock Mongoose model operations. They do not
+connect to a real MongoDB database. Passing results therefore demonstrate
+the tested HTTP responses and service behaviour under controlled mocked
+conditions, but do not verify real database writes, indexes, persistence,
+or complete end-to-end restock processing.
+
+The deployment health check confirms that the deployed API responds with
+HTTP 200 at `/health`. Because this endpoint returns a static application
+status, it is not a database-readiness check and does not prove that
+notification records were persisted or that restock processing completed.
+
 ![Evidence /health endpoint with HTTP 200](_img/cicd/health_http200.png)
 
-To see the pipeline evidence: go to **Actions** in this repo → open the latest run on `main` → both jobs are green → under **Artifacts** you can download `test-results` and `deployment-summary`.
+To inspect deployment evidence, open a successful push or manual workflow
+run on `main` and confirm that both the test and deploy jobs succeeded.
+The run provides downloadable `test-results` and `deployment-summary`
+artifacts.
+
+Scheduled runs provide testing evidence only: the test job runs and the
+deploy job is intentionally skipped. A successful scheduled run should
+not be presented as evidence of a new deployment.
 
 ![CI/CD Pipeline Success evidence - GitHub Actions run page with both jobs green + 2 artifacts](_img/cicd/pipeline_success_artifacts.png)
+
 
 ---
 
